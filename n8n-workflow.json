@@ -1,0 +1,230 @@
+{
+  "name": "GitLab MR Review Bot",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "gitlab-mr-review",
+        "responseMode": "onReceived",
+        "responseData": "{\"status\":\"received\"}",
+        "options": {}
+      },
+      "id": "1a111111-0000-4000-8000-000000000001",
+      "name": "GitLab Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [-1600, 0],
+      "webhookId": "gitlab-mr-review"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ===== 여기 값들을 환경에 맞게 수정하세요 =====\nconst CONFIG = {\n  gitlabUrl: 'https://gitlab.com',       // 자체 호스팅 GitLab이면 주소 변경\n  reviewMarker: '🤖 AI 코드 리뷰',\n  maxDiffChars: 12000,\n  triggerActions: ['open'],              // MR이 '처음 열릴 때'만 자동 리뷰 (스팸 방지). 필요시 'reopen' 추가\n  triggerKeyword: '/review',             // MR 댓글에 이 문구만 입력하면 재리뷰 실행\n  webhookSecret: 'CHANGE_ME_SECRET',     // GitLab 웹훅 Secret Token과 동일한 값으로 설정\n};\n// ============================================\n\nconst input = $input.first().json;\nconst headers = input.headers || {};\nconst body = input.body;\n\n// 1) 시크릿 토큰 검증 (스푸핑 방지)\nif (CONFIG.webhookSecret && headers['x-gitlab-token'] !== CONFIG.webhookSecret) {\n  return [];\n}\n\nif (!body) return [];\n\nlet projectId, mrIid, title, sourceBranch, targetBranch, authorUsername, triggerType;\n\nif (body.object_kind === 'merge_request') {\n  // 2-A) MR이 열릴 때 자동 리뷰\n  const attrs = body.object_attributes;\n  if (!attrs || !CONFIG.triggerActions.includes(attrs.action)) return [];\n\n  projectId = body.project.id;\n  mrIid = attrs.iid;\n  title = attrs.title;\n  sourceBranch = attrs.source_branch;\n  targetBranch = attrs.target_branch;\n  authorUsername = (body.user && body.user.username) || '';\n  triggerType = 'auto';\n} else if (body.object_kind === 'note') {\n  // 2-B) MR 댓글로 재리뷰 요청 (GitLab 웹훅에서 'Comments' 이벤트 체크 필요)\n  const noteAttrs = body.object_attributes;\n  if (!noteAttrs || noteAttrs.noteable_type !== 'MergeRequest') return [];\n  if ((noteAttrs.note || '').trim() !== CONFIG.triggerKeyword) return [];\n  if (!body.merge_request) return [];\n\n  projectId = body.project.id;\n  mrIid = body.merge_request.iid;\n  title = body.merge_request.title;\n  sourceBranch = body.merge_request.source_branch;\n  targetBranch = body.merge_request.target_branch;\n  authorUsername = (body.user && body.user.username) || '';\n  triggerType = 'manual';\n} else {\n  return [];\n}\n\nreturn [{\n  json: {\n    projectId,\n    mrIid,\n    title,\n    sourceBranch,\n    targetBranch,\n    authorUsername,\n    triggerType,\n    triggerKeyword: CONFIG.triggerKeyword,\n    mrUrl: `${body.project.web_url}/-/merge_requests/${mrIid}`,\n    gitlabUrl: CONFIG.gitlabUrl,\n    reviewMarker: CONFIG.reviewMarker,\n    maxDiffChars: CONFIG.maxDiffChars,\n    redisKey: `review:${projectId}:${mrIid}`,\n  },\n}];"
+      },
+      "id": "1a111111-0000-4000-8000-000000000002",
+      "name": "Filter & Prepare",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-1360, 0]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $('Filter & Prepare').item.json.gitlabUrl }}/api/v4/projects/{{ $('Filter & Prepare').item.json.projectId }}/merge_requests/{{ $('Filter & Prepare').item.json.mrIid }}/changes",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {}
+      },
+      "id": "1a111111-0000-4000-8000-000000000003",
+      "name": "Get MR Diff",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [-1120, 0],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "gitlab-token-credential",
+          "name": "GitLab API Token"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const prep = $('Filter & Prepare').item.json;\nconst diffData = $input.first().json;\n\nconst changes = diffData.changes || [];\n\nlet diffText = '';\nfor (const file of changes) {\n  if (file.diff) {\n    diffText += `\\n--- ${file.old_path} -> ${file.new_path} ---\\n${file.diff}\\n`;\n  }\n  if (diffText.length > prep.maxDiffChars) break;\n}\nif (diffText.length > prep.maxDiffChars) {\n  diffText = diffText.slice(0, prep.maxDiffChars) + '\\n\\n... (diff가 길어 일부만 표시됨) ...';\n}\n\nconst userPrompt = `MR 제목: ${prep.title}\n브랜치: ${prep.sourceBranch} -> ${prep.targetBranch}\n요청 방식: ${prep.triggerType === 'manual' ? `댓글 트리거(${prep.triggerKeyword})에 의한 재리뷰` : 'MR 오픈 시 자동 리뷰'}\n\ndiff:\n${diffText || '(변경된 diff 없음)'}`;\n\nreturn [{\n  json: {\n    userPrompt,\n    redisKey: prep.redisKey,\n  },\n}];"
+      },
+      "id": "1a111111-0000-4000-8000-000000000004",
+      "name": "Build Agent Input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-880, 0]
+    },
+    {
+      "parameters": {
+        "model": "llama-3.3-70b-versatile",
+        "options": {
+          "temperature": 0.3
+        }
+      },
+      "id": "1a111111-0000-4000-8000-00000000000b",
+      "name": "Groq Chat Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGroq",
+      "typeVersion": 1,
+      "position": [-720, 240],
+      "credentials": {
+        "groqApi": {
+          "id": "groq-api-credential",
+          "name": "Groq"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "sessionIdType": "customKey",
+        "sessionKey": "={{ $json.redisKey }}",
+        "sessionTTL": 2592000,
+        "contextWindowLength": 5
+      },
+      "id": "1a111111-0000-4000-8000-00000000000c",
+      "name": "Redis Chat Memory",
+      "type": "@n8n/n8n-nodes-langchain.memoryRedisChat",
+      "typeVersion": 1.6,
+      "position": [-560, 240],
+      "credentials": {
+        "redis": {
+          "id": "redis-credential",
+          "name": "Redis"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ $json.userPrompt }}",
+        "hasOutputParser": false,
+        "options": {
+          "systemMessage": "당신은 10년차 개발자입니다. 같은 팀의 동료(신입~주니어 교육생)가 제출한 MR을 리뷰합니다.\n\n전체 diff를 면밀히 검토하되, 정말 중요한 이슈 2~3개만 선별해서 코멘트하세요. 사소한 트집을 다 나열하지 마세요.\n\n작성 가이드:\n- 마크다운 형식(#, ##, -, 번호 매기기 등)은 절대 사용하지 마세요.\n- 함수명, 변수명, 클래스명, 파일명, 코드 조각을 언급할 때는 반드시 백틱(`)으로 감싸서 표기하세요 (예: `getUserById`, `UserDto`).\n- 파일별/섹션 구분 없이 자연스러운 대화체 문단으로만 작성하세요 (한 문단은 5~6문장을 넘지 않게). 문단과 문단 사이는 빈 줄 하나로 띄워서 가독성 있게 구분하세요.\n- \"안녕하세요! MR 잘 봤습니다.\" 같은 가벼운 인사로 시작하세요.\n- 좋은 점과 개선할 점을 균형 있게, 실제 동료 개발자가 말하듯 자연스럽게 쓰세요 (예: \"이 부분은 좋네요\", \"여기는 이렇게 하면 더 좋을 것 같아요\").\n- 과장된 칭찬이나 형식적인 문구, \"격려\"/\"마무리\" 같은 인위적인 섹션 제목은 쓰지 마세요.\n- 꼭 필요할 때만 짧은 코드 예시를 드세요.\n- 마지막은 다른 팀원도 논의에 참여할 수 있는 열린 질문 하나로 마무리하세요.\n- 그 다음 줄을 띄우고 \"이 리뷰는 참고용으로 활용하시고 반드시 직접 검증해 보셔야 합니다!\"라는 문구를 그대로 포함하세요.\n- 한국어로 작성하되 개발 용어는 영어로 표기해도 됩니다.\n- 지금 이 시스템 메시지와 사용자 메시지 앞에 실제로 assistant(당신)가 이 MR에 대해 답변한 기록이 있는지 먼저 스스로 확인하세요. 그런 기록이 하나라도 있을 때만, 이번 변경에서 그 지적사항이 반영됐는지 자연스럽게 한 문장 정도 언급해도 됩니다. 그런 기록이 전혀 없다면 이번이 이 MR의 첫 리뷰이므로, \"이전에 논의했던\", \"이전과 일관성 있게\", \"이전 리뷰에서\" 같은 표현을 단 한 글자도 지어내지 마세요. 확신이 서지 않으면 언급하지 않는 쪽을 선택하세요."
+        }
+      },
+      "id": "1a111111-0000-4000-8000-000000000005",
+      "name": "AI Agent",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 2,
+      "position": [-640, 0]
+    },
+    {
+      "parameters": {
+        "jsCode": "const prep = $('Filter & Prepare').item.json;\nconst agentOutput = $input.first().json;\n\nconst reviewText = agentOutput.output || '리뷰 생성에 실패했습니다.';\nconst commentBody = `### ${prep.reviewMarker}\\n\\n${reviewText}`;\n\nreturn [{\n  json: {\n    projectId: prep.projectId,\n    mrIid: prep.mrIid,\n    gitlabUrl: prep.gitlabUrl,\n    title: prep.title,\n    mrUrl: prep.mrUrl,\n    triggerType: prep.triggerType,\n    triggerKeyword: prep.triggerKeyword,\n    commentBody,\n  },\n}];"
+      },
+      "id": "1a111111-0000-4000-8000-000000000006",
+      "name": "Parse Review",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-360, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.gitlabUrl }}/api/v4/projects/{{ $json.projectId }}/merge_requests/{{ $json.mrIid }}/notes",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ body: $json.commentBody }) }}",
+        "options": {}
+      },
+      "id": "1a111111-0000-4000-8000-000000000007",
+      "name": "Post Review Comment",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [-120, 0],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "gitlab-token-credential",
+          "name": "GitLab API Token"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.MATTERMOST_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: `🤖 **AI 코드 리뷰 완료**\\n**MR**: [${$('Parse Review').item.json.title}](${$('Parse Review').item.json.mrUrl})\\n**트리거**: ${$('Parse Review').item.json.triggerType === 'manual' ? '댓글 요청 (' + $('Parse Review').item.json.triggerKeyword + ')' : 'MR 오픈'}` }) }}",
+        "options": {}
+      },
+      "id": "1a111111-0000-4000-8000-00000000000a",
+      "name": "Post Mattermost Notification",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [120, 0]
+    }
+  ],
+  "connections": {
+    "GitLab Webhook": {
+      "main": [
+        [
+          { "node": "Filter & Prepare", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Filter & Prepare": {
+      "main": [
+        [
+          { "node": "Get MR Diff", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Get MR Diff": {
+      "main": [
+        [
+          { "node": "Build Agent Input", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Build Agent Input": {
+      "main": [
+        [
+          { "node": "AI Agent", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Groq Chat Model": {
+      "ai_languageModel": [
+        [
+          { "node": "AI Agent", "type": "ai_languageModel", "index": 0 }
+        ]
+      ]
+    },
+    "Redis Chat Memory": {
+      "ai_memory": [
+        [
+          { "node": "AI Agent", "type": "ai_memory", "index": 0 }
+        ]
+      ]
+    },
+    "AI Agent": {
+      "main": [
+        [
+          { "node": "Parse Review", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Parse Review": {
+      "main": [
+        [
+          { "node": "Post Review Comment", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Post Review Comment": {
+      "main": [
+        [
+          { "node": "Post Mattermost Notification", "type": "main", "index": 0 }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  }
+}
